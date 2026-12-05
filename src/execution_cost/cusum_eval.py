@@ -27,7 +27,8 @@ import numpy as np
 
 from execution_cost.alpha import AlphaParams, simulate_alpha_path, simulate_regime_path
 from execution_cost.decay_gate import (
-    CusumGateParams, GateParams, cusum_gate_states, gated_walk_forward, gated_walk_forward_states, shadow_record,
+    CusumGateParams, GateParams, cusum_gate_states, gated_walk_forward, gated_walk_forward_states, ic_record,
+    shadow_record,
 )
 from execution_cost.metrics import annualized_sharpe
 from execution_cost.walkforward import run_rules, walk_forward
@@ -518,3 +519,82 @@ def capped_redetection(seeds=None, market: str = "decay") -> dict:
     return {"reentries": int(reent), "per_seed": reent / len(seeds),
             "median_on_spell": float(np.median(spells)) if spells.size else 0.0,
             "share_on_spell_over_500": float((spells > 500).mean()) if spells.size else 0.0}
+
+
+# --- Slice 12: a CUSUM on the signal's edge (ic_record) instead of the net PnL ----------------------
+# Frozen before seeds 1400-1459 ran. Dev seeds 1-10 (slice 11 used 1-5 as dev) were run once with
+# both arms to write the expectation: decay post bps/day ungated -0.791, CUSUM-S0.75 -0.300,
+# CUSUM-IC -0.201; control OOS Sharpe 1.016 / 0.937 / 0.872, i.e. a control cost of 0.079 for
+# CUSUM-S0.75 and 0.144 for CUSUM-IC. The IC arm uses no shrink: its reference is not the
+# in-sample net of a selected rule, so slice 8's reason for shrinking does not apply.
+
+IC_PROTOCOL = {
+    "seeds": tuple(range(1400, 1460)),
+    "shrink_pnl": 0.75,  # the comparator: slice 8/10's CUSUM-S0.75 on the shadow net PnL
+    "shrink_ic": 1.0,
+    "alpha_level": 0.05,
+    "max_control_sharpe_loss": 0.10,
+    "hypotheses": {
+        "H19": "CUSUM-IC's control cost (ungated minus gated OOS net Sharpe), as the upper end of its 95% CI, "
+               "is below 0.10 (slice 11's CI-bounded budget).",
+        "H20": "CUSUM-IC beats ungated on post-decay net bps/day (one-sided paired t, 5%).",
+        "H21": "CUSUM-IC beats CUSUM-S0.75 on post-decay net bps/day (one-sided paired t, 5%).",
+        "decision": "CUSUM-IC is recommended only if H19 and H20 pass. H21 is reported either way; the package "
+                    "default (no gate) does not change in this slice.",
+        "expectation": "From dev seeds 1-10: H19 fails (dev control cost 0.144, above the budget even as a point), "
+                       "H20 passes, H21 is borderline (dev gain +0.10 bps/day on 10 seeds).",
+    },
+}
+IC_ARMS = ("ungated", "CUSUM-S", "CUSUM-IC")
+
+
+def ic_seed(seed: int, market: str = "decay") -> dict:
+    path, sw, costs, runs, wf = _wf_for(seed, market)
+    post = wf.oos_index >= sw
+    s0 = wf.fold_starts[0]
+    c, p = CUSUM_PROTOCOL["cusum"], IC_PROTOCOL
+    res = {"ungated": (wf.net, np.ones(post.size))}
+    for arm, series, shrink in (("CUSUM-S", shadow_record(wf, runs), p["shrink_pnl"]),
+                                ("CUSUM-IC", ic_record(path), p["shrink_ic"])):
+        on = cusum_gate_states(series, s0, CusumGateParams(arl0=c["arl0"], ref_bars=c["ref_bars"], shrink=shrink))
+        res[arm] = (gated_walk_forward_states(path, wf, runs, costs, on).net, on)
+    out = {}
+    for arm, (net, state) in res.items():
+        off_post = np.flatnonzero(state[post] == 0.0)
+        out[arm] = {"post_bps": float(net[post].mean() * 1e4), "oos_sharpe": annualized_sharpe(net),
+                    "share_on_pre": float(state[~post].mean()), "share_on_post": float(state[post].mean()),
+                    "switches": int(np.abs(np.diff(state)).sum()),
+                    "first_off_after_switch": int(off_post[0]) if off_post.size else None}
+    return out
+
+
+def run_ic_study(seeds=None) -> dict:
+    p = IC_PROTOCOL
+    seeds = tuple(seeds if seeds is not None else p["seeds"])
+    markets = tuple(CUSUM_PROTOCOL["markets"])
+    rows = {m: [ic_seed(s, m) for s in seeds] for m in markets}
+
+    def arr(m, arm, key):
+        return np.array([r[arm][key] for r in rows[m]], dtype=float)
+
+    keys = ("post_bps", "oos_sharpe", "share_on_pre", "share_on_post", "switches")
+    means = {m: {a: {k: float(np.mean(arr(m, a, k))) for k in keys} for a in IC_ARMS} for m in markets}
+    tests = {arm: {"decay_post_bps": paired_seed_test(arr("decay", arm, "post_bps"), arr("decay", "ungated", "post_bps"),
+                                                      alternative="greater"),
+                   "flip_post_bps": paired_seed_test(arr("flip", arm, "post_bps"), arr("flip", "ungated", "post_bps"),
+                                                     alternative="greater"),
+                   "control_sharpe": paired_seed_test(arr("control", arm, "oos_sharpe"),
+                                                      arr("control", "ungated", "oos_sharpe"))}
+             for arm in ("CUSUM-S", "CUSUM-IC")}
+    cis = {arm: [float(-(t["control_sharpe"]["mean"] + 1.96 * t["control_sharpe"]["se"])),
+                 float(-(t["control_sharpe"]["mean"] - 1.96 * t["control_sharpe"]["se"]))] for arm, t in tests.items()}
+    head = {"decay_post_bps": paired_seed_test(arr("decay", "CUSUM-IC", "post_bps"), arr("decay", "CUSUM-S", "post_bps"),
+                                               alternative="greater"),
+            "control_sharpe": paired_seed_test(arr("control", "CUSUM-IC", "oos_sharpe"),
+                                               arr("control", "CUSUM-S", "oos_sharpe"))}
+    t = tests["CUSUM-IC"]
+    h19 = bool(cis["CUSUM-IC"][1] < p["max_control_sharpe_loss"])
+    h20 = bool(t["decay_post_bps"]["p"] < p["alpha_level"] and t["decay_post_bps"]["mean"] > 0)
+    h21 = bool(head["decay_post_bps"]["p"] < p["alpha_level"] and head["decay_post_bps"]["mean"] > 0)
+    return {"seeds": list(seeds), "means": means, "tests": tests, "ic_vs_pnl": head, "control_cost_ci": cis,
+            "H19": h19, "H20": h20, "H21": h21, "recommend": bool(h19 and h20)}
