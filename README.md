@@ -55,6 +55,7 @@ python scripts/run_clustered_dsr.py                 # slice 6: clustered trial c
 python scripts/run_cusum_slice.py                   # slice 7: CUSUM gate under an IC decay and flip (~2 s)
 python scripts/run_shrunk_cusum.py                  # slice 8: CUSUM with a shrunk in-sample reference (~2 s)
 python scripts/run_offcap_cusum.py                  # slice 11: shrunk CUSUM with an off-spell cap (~3 s)
+python scripts/run_ic_cusum.py                      # slice 12: CUSUM on the signal edge vs on net PnL (~3 s)
 ```
 
 ## Layout
@@ -81,7 +82,7 @@ python scripts/run_offcap_cusum.py                  # slice 11: shrunk CUSUM wit
 - `src/execution_cost/walkforward.py` - expanding-window rule selection, OOS stitching
 - `src/execution_cost/walkforward_eval.py` - slice-5 pre-registered protocol and harness
 - `src/execution_cost/decay_gate.py` - slice-6 trailing gate, slice-7 CUSUM gate with an ARL-derived level
-- `src/execution_cost/cusum_eval.py` - slice-7 protocol (decay, flip, control) and reference-bias reading
+- `src/execution_cost/cusum_eval.py` - slice-7 protocol (decay, flip, control) and reference-bias reading; slices 8-12 protocols
 - `scripts/run_walkforward_slice.py` - CLI for slice 5
 - `scripts/run_adaptive_slice.py` - CLI for slice 4
 - `scripts/run_cost_slice.py` - CLI for baseline + cost curve
@@ -143,6 +144,71 @@ Reading:
 - POV is idealised: it sees current-interval volume without lag. *(Slice 3 adds an implementable lag-1 POV.)*
 - Single stock, single day horizon, constant intraday vol, no intraday vol smile, no cross-impact.
 - The first-slice limits still apply to the portfolio-level Sharpe analysis (full-sample stats, synthetic factor).
+
+## Slice 12 (2026-12-05): a CUSUM on the signal's edge instead of the net PnL - not faster, not recommended
+
+Slice 11's post-hoc reading named the binding constraint: the CUSUM's detection delay at an ARL of 2,520 bars, so a
+faster detector of the decay itself, not another re-entry rule, would have to change. Slices 7-11 all watched the
+shadow net PnL: the edge of a smoothed, costed position, with an alive reference taken from the first fold's
+in-sample net (optimistic, hence slice 8's shrink). Slice 12 watches a different statistic. `decay_gate.ic_record`
+is the per-bar edge of the unsmoothed desired position, `target[t] * r[t] / vol[t]`. It has the same timing, no gate
+feedback and no selection bias in its reference, and its mean is proportional to the IC. The CUSUM, ARL target and
+reference window are unchanged, and there is no shrink. Frozen in `cusum_eval.IC_PROTOCOL` before fresh seeds
+1400-1459 ran:
+
+- **H19:** CUSUM-IC's control cost, as the upper end of its 95% CI, is below 0.10 Sharpe (slice 11's budget rule).
+- **H20:** it beats ungated on post-decay net bps/day (one-sided paired t, 5%).
+- **H21** (reported): it beats CUSUM-S0.75 on post-decay net bps/day (one-sided paired t, 5%).
+- Recommended only if H19 and H20 pass. **Expectation** from dev seeds 1-10: H19 fails (dev cost 0.144), H20
+  passes, H21 borderline.
+
+Run: `python scripts/run_ic_cusum.py` (~3 s; `artifacts/ic_cusum.md`).
+
+| arm | decay: post bps/day | decay: on post | flip: post bps/day | control: OOS net Sharpe | control: on after bar 2,520 | control: switches |
+|---|---|---|---|---|---|---|
+| ungated WF-PARTIAL | -0.589 | 1.000 | -1.840 | 0.901 | 1.000 | 0.0 |
+| CUSUM-S0.75 on net PnL (slice 8/10) | -0.173 | 0.283 | -0.230 | 0.810 | 0.789 | 2.0 |
+| CUSUM-IC on the signal edge | -0.138 | 0.268 | -0.246 | 0.814 | 0.842 | 2.5 |
+
+| gate - ungated | decay post bps/day (one-sided) | flip post bps/day (one-sided) | control OOS Sharpe | control cost 95% CI |
+|---|---|---|---|---|
+| CUSUM-S0.75 on net PnL (slice 8/10) | +0.416 ± 0.097 (p = 0.000, 41/60) | +1.609 ± 0.111 (p = 0.000, 58/60) | -0.090 ± 0.016 (p = 0.000, 9/60) | [0.059, 0.122] |
+| CUSUM-IC on the signal edge | +0.451 ± 0.091 (p = 0.000, 40/60) | +1.594 ± 0.113 (p = 0.000, 59/60) | -0.086 ± 0.016 (p = 0.000, 5/60) | [0.055, 0.118] |
+
+CUSUM-IC - CUSUM-S0.75: decay post bps/day +0.036 ± 0.051 (p = 0.244, 28/60) (one-sided); control OOS Sharpe +0.004 ± 0.019 (p = 0.829, 23/60) (two-sided).
+
+H19 (control cost CI upper end < 0.1): **False**; H20 (post-decay gain over ungated): **True**; H21 (post-decay gain over CUSUM-S0.75): **False**; recommend CUSUM-IC: **False**.
+
+**H20 passes, H19 and H21 fail; CUSUM-IC is not recommended.** It protects against the decay as well as the PnL gate
+(+0.451 bps/day over ungated, p < 0.001), but its control cost is 0.086 Sharpe with a CI of 0.055-0.118, over the
+budget. Against CUSUM-S0.75 it gains +0.036 bps/day after the decay (p = 0.244) and is level on control. The
+two statistics give almost the same gate. The expectation held, though the dev seeds overstated the control cost
+(0.144 vs 0.086). The package default (no gate) is unchanged, and no gate tested so far passes the CI-bounded
+budget.
+
+### Post-hoc reading (decides nothing; `cusum_eval.ic_vs_pnl_reading`)
+
+| statistic | reference per-bar Sharpe | OOS per-bar Sharpe (control) | reference above OOS | per-bar Sharpe after the break (decay) | off-sum drift after the break |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| net PnL, shrink 0.75 | 0.054 | 0.058 | 21/60 | -0.013 | 0.038 |
+| signal edge (ic_record) | 0.083 | 0.086 | 32/60 | +0.004 | 0.045 |
+
+- **The edge is the cleaner statistic,** about 1.5x the per-bar Sharpe. Its reference is unbiased (above the OOS
+  level on 32/60 seeds), as the design meant.
+- **Costs give the PnL gate an extra push that cancels this.** After the break the costed PnL turns negative
+  while the edge only falls to about zero. The off-sum's drift after the break is therefore only 1.2x larger on
+  the edge. Paired detection delays do not differ: the IC gate is faster on 29 seeds and slower on 25
+  (Wilcoxon p = 0.35). The PnL gate was already off at the break, after an earlier false alarm, on 13 seeds and the
+  IC gate on 7. The two gates agree on 83% of control bars.
+- So swapping the input buys little at this ARL. The delay comes from the alive edge being small: a daily
+  Sharpe below 0.1 per bar, against an ARL of 2,520 bars. A faster detector would need either a shorter ARL (more
+  control cost) or a statistic with a larger alive-to-dead gap, for example several signals' edges pooled.
+
+### Weaknesses
+
+- One statistic swap, the same synthetic AR(1) alpha, one break shape at a known bar. A single-asset edge is
+  the noisiest case; pooling edges across assets or signals, the natural next step, is not tested.
+- The detection-delay comparison is post-hoc and censored by gates already off at the break.
 
 ## Slice 11 (2026-11-24): an off-spell cap fixes the control cost but loses the decay protection
 
