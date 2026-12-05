@@ -24,6 +24,7 @@ from __future__ import annotations
 from dataclasses import replace
 
 import numpy as np
+from scipy import stats
 
 from execution_cost.alpha import AlphaParams, simulate_alpha_path, simulate_regime_path
 from execution_cost.decay_gate import (
@@ -598,3 +599,60 @@ def run_ic_study(seeds=None) -> dict:
     h21 = bool(head["decay_post_bps"]["p"] < p["alpha_level"] and head["decay_post_bps"]["mean"] > 0)
     return {"seeds": list(seeds), "means": means, "tests": tests, "ic_vs_pnl": head, "control_cost_ci": cis,
             "H19": h19, "H20": h20, "H21": h21, "recommend": bool(h19 and h20)}
+
+
+def ic_vs_pnl_reading(seeds=None) -> dict:
+    """Post-hoc slice-12 reading (decides nothing): why the two CUSUM inputs give nearly the same gate.
+
+    For each statistic (shadow net PnL with shrink 0.75, ic_record with none) it reports, over the
+    control seeds, the per-bar Sharpe the reference window claims (after the shrink) and the per-bar
+    Sharpe the statistic actually has out of sample; on the decay seeds, the median bars from the break
+    to the first off bar and the statistic's per-bar Sharpe after the break; and on control, the share of
+    OOS bars where the two gates agree.
+    """
+    c, p = CUSUM_PROTOCOL["cusum"], IC_PROTOCOL
+    seeds = tuple(seeds if seeds is not None else p["seeds"])
+    out = {k: {"ref_sr": [], "oos_sr": [], "delay": [], "dead_sr": []} for k in ("pnl", "ic")}
+    agree = []
+    for s in seeds:
+        for market in ("control", "decay"):
+            path, sw, costs, runs, wf = _wf_for(s, market)
+            s0 = wf.fold_starts[0]
+            states = {}
+            for key, series, shrink in (("pnl", shadow_record(wf, runs), p["shrink_pnl"]),
+                                        ("ic", ic_record(path), p["shrink_ic"])):
+                on = cusum_gate_states(series, s0, CusumGateParams(arl0=c["arl0"], ref_bars=c["ref_bars"],
+                                                                   shrink=shrink))
+                states[key] = on
+                if market == "control":
+                    ref = series[s0 - c["ref_bars"]:s0]
+                    oos = series[s0:]
+                    out[key]["ref_sr"].append(shrink * ref.mean() / ref.std(ddof=1))
+                    out[key]["oos_sr"].append(oos.mean() / oos.std(ddof=1))
+                else:
+                    off = np.flatnonzero(on[wf.oos_index >= sw] == 0.0)
+                    out[key]["delay"].append(int(off[0]) if off.size else None)
+                    dead = series[sw + 1:]
+                    out[key]["dead_sr"].append(dead.mean() / dead.std(ddof=1))
+            if market == "control":
+                agree.append(float((states["pnl"] == states["ic"]).mean()))
+    res = {}
+    for key, d in out.items():
+        delays = [x for x in d["delay"] if x is not None]
+        res[key] = {"ref_sr": float(np.median(d["ref_sr"])), "oos_sr": float(np.median(d["oos_sr"])),
+                    "ref_above_oos": int(np.sum(np.array(d["ref_sr"]) > np.array(d["oos_sr"]))),
+                    "dead_sr": float(np.median(d["dead_sr"])),
+                    # off-sum drift per bar after the break, in the statistic's sd: midpoint minus dead level
+                    "post_drift": float(np.median(0.5 * np.array(d["ref_sr"]) - np.array(d["dead_sr"]))),
+                    "median_delay": float(np.median(delays)) if delays else None,
+                    "never_off": int(sum(x is None for x in d["delay"]))}
+    # paired delays (a gate that never switches off counts as the rest of the path); a delay of 0 means the
+    # gate was already off at the break after an earlier false alarm
+    a = np.array([x if x is not None else 10**6 for x in out["pnl"]["delay"]], dtype=float)
+    b = np.array([x if x is not None else 10**6 for x in out["ic"]["delay"]], dtype=float)
+    res["delay_paired"] = {"ic_faster": int((b < a).sum()), "ic_slower": int((b > a).sum()),
+                           "pnl_off_at_break": int((a == 0).sum()), "ic_off_at_break": int((b == 0).sum()),
+                           "wilcoxon_p": float(stats.wilcoxon(b, a).pvalue) if np.any(a != b) else 1.0}
+    res["control_agreement"] = float(np.mean(agree))
+    res["n"] = len(seeds)
+    return res
