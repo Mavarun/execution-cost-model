@@ -231,3 +231,29 @@ def gated_walk_forward_states(
         w_held = float(w[-1])
     return GatedResult(on=on, weights=np.concatenate(parts["w"]), gross=np.concatenate(parts["g"]),
                        cost=np.concatenate(parts["c"]), net=np.concatenate(parts["n"]))
+
+
+# --- Slice 12: a CUSUM on the signal's edge rather than on the strategy's net PnL ---------------
+# Slices 7-11 ran the CUSUM on the shadow net return. That series is the edge of a *smoothed,
+# costed* position chosen walk-forward, and its alive reference is the first fold's in-sample net
+# of the rule picked on it, which is optimistic (slice 8). Both make the decay hard to see: slice
+# 11's post-hoc reading found the detection delay at the ARL target, not the re-entry rule, to be
+# the binding constraint. The edge of the raw desired position is a different statistic.
+
+
+def ic_record(path: AlphaPath) -> np.ndarray:
+    """Per-bar edge of the unsmoothed target, in units of the bar's vol: ``target[t] * r[t] / vol[t]``.
+
+    ``target[t]`` is the position the trader wanted over bar ``t`` (built from the signal at
+    ``t - 1``), so this is the return the desired position would have earned, scaled to unit asset
+    vol, before any trading rule, smoothing or cost. It is known once ``returns[t]`` is, the same
+    timing as the shadow record, and it does not depend on any gate or walk-forward choice, so a
+    CUSUM on it has no feedback loop and its reference window carries no selection bias. Its mean
+    is proportional to the signal's IC; when the IC goes to zero the mean goes to zero.
+
+    Pass it to :func:`cusum_gate_states` in place of the shadow record.
+    """
+    vol = np.asarray(path.daily_vol, dtype=float)
+    if np.any(vol <= 0):
+        raise ValueError("daily_vol must be positive")
+    return np.asarray(path.target, dtype=float) * np.asarray(path.returns, dtype=float) / vol
