@@ -135,3 +135,53 @@ def run_book_study(seeds=None, k: int | None = None) -> dict:
     return {"seeds": list(seeds), "k": int(k or p["k_sleeves"]), "means": means, "tests": tests,
             "pooled_vs_sleeve": head, "control_cost_ci": cis, "H22": h22, "H23": h23, "H24": h24,
             "recommend": bool(h22 and h23)}
+
+
+def pooled_reading(seeds=None, ks=(1, 2, 4, 8)) -> dict:
+    """Post-hoc slice-13 reading (decides nothing): where the pooled gate's gain comes from, and how it moves with K.
+
+    * Detection after the decay: bars from the break to the first off bar, pooled gate vs the median
+      sleeve's own gate, paired by seed (a gate never off counts as the rest of the path; 0 means
+      already off at the break after an earlier false alarm).
+    * Alive edge: the per-bar Sharpe of the reference window (the 1,260 bars before the first OOS bar)
+      for the pooled edge vs the mean single-sleeve edge, on the control seeds.
+    * K sweep on the same seeds: pooled control cost (mean sleeve Sharpe) and post-decay gain over the
+      ungated book for K in ``ks``. K = 1 is slice 12's single-asset gate.
+    """
+    from scipy import stats
+
+    p = BOOK_PROTOCOL
+    seeds = tuple(seeds if seeds is not None else p["seeds"])
+    big = 10**6
+    pooled_d, sleeve_d = [], []
+    for s in seeds:
+        r = book_seed(s, "decay")
+        pf = r["CUSUM-IC/pooled"]["first_off_after_switch"][0]
+        sf = [x if x is not None else big for x in r["CUSUM-IC/sleeve"]["first_off_after_switch"]]
+        pooled_d.append(pf if pf is not None else big)
+        sleeve_d.append(float(np.median(sf)))
+    a, b = np.array(pooled_d, dtype=float), np.array(sleeve_d, dtype=float)
+    c = CUSUM_PROTOCOL["cusum"]
+    ratio = []
+    for s in seeds:
+        sleeves = [_wf_for(x, "control") for x in asset_seeds(s)]
+        s0 = sleeves[0][4].fold_starts[0]
+        win = slice(s0 - c["ref_bars"], s0)
+        one = [ic_record(pp)[win] for pp, *_ in sleeves]
+        pool = pooled_ic_record([pp for pp, *_ in sleeves])[win]
+        sr1 = float(np.mean([x.mean() / x.std(ddof=1) for x in one]))
+        ratio.append((pool.mean() / pool.std(ddof=1)) / sr1 if sr1 > 0 else np.nan)
+    sweep = {}
+    for k in ks:
+        o = run_book_study(seeds, k=k)
+        t = o["tests"]["CUSUM-IC/pooled"]
+        sweep[str(k)] = {"control_cost": float(-t["control_sleeve_sharpe"]["mean"]),
+                         "control_cost_ci_hi": float(o["control_cost_ci"]["CUSUM-IC/pooled"][1]),
+                         "decay_gain_bps": float(t["decay_post_bps"]["mean"]),
+                         "decay_on_post": float(o["means"]["decay"]["CUSUM-IC/pooled"]["share_on_post"])}
+    return {"n": len(seeds),
+            "delay": {"pooled_median": float(np.median(a[a < big])), "sleeve_median": float(np.median(b[b < big])),
+                      "pooled_faster": int((a < b).sum()), "pooled_slower": int((a > b).sum()),
+                      "pooled_off_at_break": int((a == 0).sum()), "sleeve_median_off_at_break": int((b == 0).sum()),
+                      "wilcoxon_p": float(stats.wilcoxon(a, b).pvalue) if np.any(a != b) else 1.0},
+            "alive_sharpe_ratio_median": float(np.nanmedian(ratio)), "k_sweep": sweep}
