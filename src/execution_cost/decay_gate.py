@@ -257,3 +257,27 @@ def ic_record(path: AlphaPath) -> np.ndarray:
     if np.any(vol <= 0):
         raise ValueError("daily_vol must be positive")
     return np.asarray(path.target, dtype=float) * np.asarray(path.returns, dtype=float) / vol
+
+
+# --- Slice 13: one CUSUM on the edge pooled across a book of sleeves ------------------------------
+# Slice 12's post-hoc reading: the IC CUSUM is slow because a single asset's alive edge is tiny (a
+# per-bar Sharpe below 0.1 against an ARL of 2,520 bars). When several sleeves trade the same signal
+# family and the family dies at once, the average of their edges keeps the alive mean and shrinks the
+# noise by about sqrt(K) if the sleeves' noise is independent, so the drift per bar a CUSUM sees grows
+# by the same factor.
+
+
+def pooled_ic_record(paths: list[AlphaPath]) -> np.ndarray:
+    """Equal-weight mean of :func:`ic_record` across ``paths`` (same length, same bar timing).
+
+    Each sleeve's edge is already in units of its own vol, so the mean weights every sleeve equally in
+    risk. Same timing as :func:`ic_record` (bar ``t`` is known once every ``returns[t]`` is), no gate
+    feedback, no walk-forward choice. Pass it to :func:`cusum_gate_states` and apply the one state to
+    every sleeve.
+    """
+    if not paths:
+        raise ValueError("need at least one path")
+    recs = [ic_record(p) for p in paths]
+    if len({r.size for r in recs}) != 1:
+        raise ValueError("paths must have the same length")
+    return np.mean(np.vstack(recs), axis=0)
