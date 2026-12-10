@@ -56,6 +56,7 @@ python scripts/run_cusum_slice.py                   # slice 7: CUSUM gate under 
 python scripts/run_shrunk_cusum.py                  # slice 8: CUSUM with a shrunk in-sample reference (~2 s)
 python scripts/run_offcap_cusum.py                  # slice 11: shrunk CUSUM with an off-spell cap (~3 s)
 python scripts/run_ic_cusum.py                      # slice 12: CUSUM on the signal edge vs on net PnL (~3 s)
+python scripts/run_book_cusum.py                    # slice 13: one CUSUM on a 4-sleeve book's pooled edge vs one per sleeve (~10 s)
 ```
 
 ## Layout
@@ -83,6 +84,7 @@ python scripts/run_ic_cusum.py                      # slice 12: CUSUM on the sig
 - `src/execution_cost/walkforward_eval.py` - slice-5 pre-registered protocol and harness
 - `src/execution_cost/decay_gate.py` - slice-6 trailing gate, slice-7 CUSUM gate with an ARL-derived level
 - `src/execution_cost/cusum_eval.py` - slice-7 protocol (decay, flip, control) and reference-bias reading; slices 8-12 protocols
+- `src/execution_cost/book_eval.py` - slice-13 book of sleeves, pooled-edge vs per-sleeve CUSUM protocol and post-hoc reading
 - `scripts/run_walkforward_slice.py` - CLI for slice 5
 - `scripts/run_adaptive_slice.py` - CLI for slice 4
 - `scripts/run_cost_slice.py` - CLI for baseline + cost curve
@@ -144,6 +146,80 @@ Reading:
 - POV is idealised: it sees current-interval volume without lag. *(Slice 3 adds an implementable lag-1 POV.)*
 - Single stock, single day horizon, constant intraday vol, no intraday vol smile, no cross-impact.
 - The first-slice limits still apply to the portfolio-level Sharpe analysis (full-sample stats, synthetic factor).
+
+## Slice 13 (2026-12-10): one CUSUM on the edge pooled across a 4-sleeve book - faster, cheaper, recommended
+
+Slice 12's post-hoc reading said the IC CUSUM is slow because one asset's alive edge is tiny (a per-bar Sharpe
+below 0.1 against an ARL of 2,520 bars), and named the next step: pool several edges. Slice 13 builds a book of 4
+sleeves per seed. Each sleeve is slice 12's market, costs and WF-PARTIAL strategy unchanged, on its own asset seed
+(`10 * seed + k`), with equal capital. The signal family decays (or flips) at bar 2,520 on all four at once.
+`decay_gate.pooled_ic_record` averages the four per-bar edges; one CUSUM on it (same ARL target and reference
+window, no shrink) switches every sleeve. The comparator is slice 12's gate run on each sleeve separately. Frozen in
+`book_eval.BOOK_PROTOCOL` and pushed before fresh seeds 1500-1559 (asset seeds 15000-15593) ran:
+
+- **H22:** the pooled gate's control cost, in mean sleeve OOS net Sharpe (the single-asset units of slices
+  10-12), has a 95% CI upper end below 0.10.
+- **H23:** it beats the ungated book on post-decay net bps/day (one-sided paired t, 5%).
+- **H24** (reported, the speed claim): it beats the per-sleeve gates on post-decay net bps/day (one-sided, 5%).
+- Recommended only if H22 and H23 pass. **Expectation** from dev seeds 9001-9010: all three pass (dev pooled
+  control cost 0.021, per-sleeve 0.113).
+
+Run: `python scripts/run_book_cusum.py` (~10 s; `artifacts/book_cusum.md`).
+
+| arm | decay: post bps/day | decay: on post | flip: post bps/day | control: book Sharpe | control: mean sleeve Sharpe | control: on after bar 2,520 | control: switches per sleeve |
+|---|---|---|---|---|---|---|---|
+| ungated WF-PARTIAL book | -0.639 | 1.000 | -1.924 | 1.882 | 0.938 | 1.000 | 0.00 |
+| CUSUM-IC per sleeve (slice 12 x 4) | -0.158 | 0.251 | -0.245 | 1.737 | 0.858 | 0.838 | 2.45 |
+| one CUSUM-IC on the pooled edge | -0.105 | 0.126 | -0.102 | 1.791 | 0.892 | 0.924 | 2.68 |
+
+| gate - ungated | decay post bps/day (one-sided) | flip post bps/day (one-sided) | control sleeve Sharpe | control book Sharpe | control cost 95% CI (sleeve Sharpe) |
+|---|---|---|---|---|---|
+| CUSUM-IC per sleeve (slice 12 x 4) | +0.481 ± 0.050 (p = 0.000, 54/60) | +1.679 ± 0.060 (p = 0.000, 60/60) | -0.080 ± 0.008 (p = 0.000, 4/60) | -0.145 ± 0.015 (p = 0.000, 3/60) | [0.065, 0.095] |
+| one CUSUM-IC on the pooled edge | +0.533 ± 0.053 (p = 0.000, 56/60) | +1.822 ± 0.064 (p = 0.000, 60/60) | -0.046 ± 0.007 (p = 0.000, 0/60) | -0.091 ± 0.014 (p = 0.000, 0/60) | [0.032, 0.060] |
+
+Pooled - per sleeve: decay post bps/day +0.052 ± 0.024 (p = 0.017, 34/60) (one-sided); flip post bps/day +0.144 ± 0.014 (p = 0.000, 57/60) (one-sided); control sleeve Sharpe +0.034 ± 0.008 (p = 0.000, 47/60) (two-sided).
+
+H22 (pooled control cost CI upper end < 0.1): **True**; H23 (pooled post-decay gain over ungated): **True**; H24 (pooled post-decay gain over per-sleeve gates): **True**; recommend pooled CUSUM-IC: **True**.
+
+**All three pass; the pooled gate is recommended for a book whose sleeves share one signal family.** It costs
+0.046 sleeve Sharpe on the control (CI 0.032-0.060), well inside the CI-bounded budget (slice 12's single-asset
+gate missed it; the per-sleeve gates here clear it narrowly, CI upper 0.095), and it earns +0.533 bps/day after a decay over the ungated book (p < 0.001). Against the per-sleeve gates
+it gains +0.052 bps/day after a decay (p = 0.017) and +0.144 after a flip, and it costs 0.034 less Sharpe on the
+control. The expectation held, though the dev seeds understated the pooled control cost (0.021 vs 0.046). In
+book Sharpe the pooled gate still costs 0.091 of 1.882. The package default (no gate) is unchanged: the gate is an
+opt-in overlay (`pooled_ic_record` + `cusum_gate_states`).
+
+### Post-hoc reading (decides nothing; `book_eval.pooled_reading`)
+
+| K sleeves | control cost (sleeve Sharpe) | CI upper end | post-decay gain over ungated (bps/day) | decay: on post |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 0.079 | 0.110 | 0.372 | 0.246 |
+| 2 | 0.070 | 0.094 | 0.489 | 0.171 |
+| 4 | 0.046 | 0.060 | 0.533 | 0.126 |
+| 8 | 0.025 | 0.032 | 0.530 | 0.080 |
+
+- **The gain is the drift, as designed.** The pooled edge's alive per-bar Sharpe is 2.00x a single sleeve's
+  (sqrt(4)), so after the decay the pooled gate switches off a median 136 bars after the break against 266 for the
+  median sleeve's own gate (faster on 54 seeds, slower on 6, Wilcoxon p < 0.001).
+- **More sleeves cut the control cost steadily; the decay gain saturates by K = 4.** K = 1 is slice 12's gate on
+  these seeds and misses the budget again (CI upper 0.110).
+
+### Assumptions and limits
+
+- The sleeves' noise is independent and the family dies at the same bar on every sleeve. Correlated sleeves give
+  less than sqrt(K); a decay that hits one sleeve only is diluted by the others and detected later, or never.
+- Each sleeve trades at unit notional with its own costs, so pooling changes no trade size; one shared gate also
+  means all sleeves exit together, which a real book would have to pay for in market impact if the sleeves
+  shared liquidity.
+- Same synthetic AR(1) alpha, one break shape at a known bar, 60 seeds; the K sweep is post-hoc on the same seeds.
+
+### Weaknesses
+
+- Not tested: correlated sleeves, staggered or partial decays (one sleeve dying while the others live), and a
+  real multi-asset tape. A partial decay is the natural next protocol, since there a pooled gate could switch off
+  live sleeves or miss the dead one.
+- Book Sharpe cost (0.091) is still about 5% of the ungated book; whether that is worth +0.53 bps/day after a
+  decay depends on how often families die, which this synthetic study cannot say.
 
 ## Slice 12 (2026-12-05): a CUSUM on the signal's edge instead of the net PnL - not faster, not recommended
 
@@ -207,7 +283,7 @@ budget.
 ### Weaknesses
 
 - One statistic swap, the same synthetic AR(1) alpha, one break shape at a known bar. A single-asset edge is
-  the noisiest case; pooling edges across assets or signals, the natural next step, is not tested.
+  the noisiest case; pooling edges across assets or signals, the natural next step, was tested in slice 13 (above).
 - The detection-delay comparison is post-hoc and censored by gates already off at the break.
 
 ## Slice 11 (2026-11-24): an off-spell cap fixes the control cost but loses the decay protection
