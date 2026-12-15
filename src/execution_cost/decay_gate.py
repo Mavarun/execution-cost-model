@@ -19,7 +19,7 @@ no look-ahead.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
@@ -281,3 +281,29 @@ def pooled_ic_record(paths: list[AlphaPath]) -> np.ndarray:
     if len({r.size for r in recs}) != 1:
         raise ValueError("paths must have the same length")
     return np.mean(np.vstack(recs), axis=0)
+
+
+# --- Slice 14: a pooled gate that a single dying sleeve can still switch off ----------------------
+# Slice 13's pooled gate assumes the whole family dies at once. If one sleeve dies while the others
+# live, the pooled edge falls by only 1/K of the alive level, so its drift is diluted, and when it does
+# fire it switches the live sleeves off too. The hybrid keeps the pooled gate for a common decay and adds
+# each sleeve's own CUSUM as a second, stricter alarm that switches off that sleeve only.
+
+
+def hybrid_gate_states(own_record: np.ndarray, pooled_on: np.ndarray, start: int, gate: CusumGateParams,
+                       k: int) -> np.ndarray:
+    """One sleeve's state: on only while the shared pooled gate is on *and* its own CUSUM is on.
+
+    ``pooled_on`` is :func:`cusum_gate_states` on :func:`pooled_ic_record` (shared by the book);
+    ``own_record`` is the sleeve's :func:`ic_record`. The sleeve's own CUSUM runs with ARL target
+    ``k * gate.arl0`` (a Bonferroni-style split: the sleeve now has two ways to false-alarm, and the
+    own alarm watches one of ``k`` sleeves), everything else as ``gate``. ``k = 1`` gives the own
+    alarm the same ARL as the pooled one.
+    """
+    if k < 1:
+        raise ValueError("need k >= 1")
+    own = cusum_gate_states(own_record, start, replace(gate, arl0=gate.arl0 * k))
+    pooled_on = np.asarray(pooled_on, dtype=float)
+    if pooled_on.shape != own.shape:
+        raise ValueError("pooled_on must cover the same OOS bars as the sleeve")
+    return own * pooled_on
