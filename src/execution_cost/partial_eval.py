@@ -95,7 +95,7 @@ def _sleeve(asset_seed: int, market: str, switch_at: int | None):
     return path, costs, runs, wf
 
 
-def partial_seed(seed: int, market: str) -> dict:
+def partial_seed(seed: int, market: str, own_k: int | None = None) -> dict:
     plan = sleeve_plan(market)
     sleeves = [_sleeve(a, m, sw) for a, (m, sw) in zip(asset_seeds(seed), plan)]
     s0s = {wf.fold_starts[0] for *_, wf in sleeves}
@@ -110,7 +110,7 @@ def partial_seed(seed: int, market: str) -> dict:
     for path, costs, runs, wf in sleeves:
         rec = ic_record(path)
         arm_on = {"CUSUM-IC/sleeve": cusum_gate_states(rec, s0, gp), "CUSUM-IC/pooled": pooled_on,
-                  "hybrid": hybrid_gate_states(rec, pooled_on, s0, gp, PARTIAL_PROTOCOL["hybrid_own_arl_factor"])}
+                  "hybrid": hybrid_gate_states(rec, pooled_on, s0, gp, int(own_k or PARTIAL_PROTOCOL["hybrid_own_arl_factor"]))}
         nets["ungated"].append(wf.net)
         states["ungated"].append(np.ones(wf.net.size))
         for arm, on in arm_on.items():
@@ -129,6 +129,8 @@ def partial_seed(seed: int, market: str) -> dict:
                     "live_post_bps": float(mat[1:, post].mean() * 1e4),
                     "dead_on_post": float(st[0, post].mean()), "live_on_post": float(st[1:, post].mean()),
                     "share_on_pre": float(st[:, ~post].mean())}
+        off = np.flatnonzero(st[0, post] == 0.0)
+        out[arm]["dead_first_off"] = int(off[0]) if off.size else None
     return out
 
 
@@ -163,3 +165,53 @@ def run_partial_study(seeds=None) -> dict:
     out["H28"] = bool(cis["hybrid"][1] < p["max_control_sharpe_loss"])
     out["recommend_hybrid"] = bool(out["H26"] and out["H27"] and out["H28"])
     return out
+
+
+def partial_reading(seeds=None, own_ks=(1, 2, 4, 8, 16)) -> dict:
+    """Post-hoc slice-14 reading (decides nothing; written after the verdicts, same seeds).
+
+    * Where the partial-book loss comes from: each gate's book post-break bps/day minus the ungated
+      book's, split into the dead sleeve's part (1/K of its difference) and the live sleeves' part.
+    * Detection of the dead sleeve: bars from the break to its first off bar under each gate (a gate
+      never off counts as the rest of the path), medians and paired comparisons with the own gate.
+    * The pooled gate's off time on live sleeves after the break, partial vs control: how much of
+      the live sleeves' loss the dead sleeve causes by dragging the pooled edge down.
+    * Own-ARL sweep for the hybrid (``own_ks``): partial gain over the pooled gate and control cost.
+      ``own_k = 4`` is the frozen hybrid.
+    """
+    from scipy import stats
+
+    p = PARTIAL_PROTOCOL
+    seeds = tuple(seeds if seeds is not None else p["seeds"])
+    gated = ("CUSUM-IC/sleeve", "CUSUM-IC/pooled", "hybrid")
+    part = [partial_seed(s, "partial") for s in seeds]
+    ctrl = [partial_seed(s, "control") for s in seeds]
+    split = {}
+    for a in gated:
+        dead = np.array([(r[a]["dead_post_bps"] - r["ungated"]["dead_post_bps"]) / K for r in part])
+        live = np.array([(r[a]["live_post_bps"] - r["ungated"]["live_post_bps"]) * (K - 1) / K for r in part])
+        split[a] = {"dead_part": float(dead.mean()), "live_part": float(live.mean()), "total": float((dead + live).mean())}
+    rest = 5040 - FIRST_BREAK
+    delays = {a: np.array([r[a]["dead_first_off"] if r[a]["dead_first_off"] is not None else rest for r in part],
+                          dtype=float) for a in gated}
+    delay = {a: {"median": float(np.median(d)), "never_off": int((d == rest).sum())} for a, d in delays.items()}
+    for a in ("CUSUM-IC/pooled", "hybrid"):
+        d = delays[a] - delays["CUSUM-IC/sleeve"]
+        delay[a]["vs_own_slower"] = int((d > 0).sum())
+        delay[a]["vs_own_faster"] = int((d < 0).sum())
+        delay[a]["wilcoxon_p"] = float(stats.wilcoxon(delays[a], delays["CUSUM-IC/sleeve"]).pvalue) if np.any(d) else 1.0
+    live_off = {"partial": float(1 - np.mean([r["CUSUM-IC/pooled"]["live_on_post"] for r in part])),
+                "control": float(1 - np.mean([r["CUSUM-IC/pooled"]["live_on_post"] for r in ctrl]))}
+    sweep = {}
+    for k in own_ks:
+        pk = [partial_seed(s, "partial", own_k=k) for s in seeds]
+        ck = [partial_seed(s, "control", own_k=k) for s in seeds]
+        gain = paired_seed_test(np.array([r["hybrid"]["post_bps"] for r in pk]),
+                                np.array([r["CUSUM-IC/pooled"]["post_bps"] for r in pk]), alternative="greater")
+        cost = paired_seed_test(np.array([r["hybrid"]["sleeve_sharpe"] for r in ck]),
+                                np.array([r["ungated"]["sleeve_sharpe"] for r in ck]))
+        sweep[str(k)] = {"partial_gain_bps": gain["mean"], "partial_gain_p": gain["p"],
+                         "dead_on": float(np.mean([r["hybrid"]["dead_on_post"] for r in pk])),
+                         "live_on": float(np.mean([r["hybrid"]["live_on_post"] for r in pk])),
+                         "control_cost": float(-cost["mean"]), "control_cost_ci_hi": float(-(cost["mean"] - 1.96 * cost["se"]))}
+    return {"n": len(seeds), "loss_split": split, "dead_delay": delay, "pooled_live_off": live_off, "own_k_sweep": sweep}
