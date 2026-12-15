@@ -57,6 +57,7 @@ python scripts/run_shrunk_cusum.py                  # slice 8: CUSUM with a shru
 python scripts/run_offcap_cusum.py                  # slice 11: shrunk CUSUM with an off-spell cap (~3 s)
 python scripts/run_ic_cusum.py                      # slice 12: CUSUM on the signal edge vs on net PnL (~3 s)
 python scripts/run_book_cusum.py                    # slice 13: one CUSUM on a 4-sleeve book's pooled edge vs one per sleeve (~10 s)
+python scripts/run_partial_cusum.py                 # slice 14: the pooled gate under partial / staggered decays, and a hybrid gate (~15 s; --posthoc ~40 s)
 ```
 
 ## Layout
@@ -85,6 +86,7 @@ python scripts/run_book_cusum.py                    # slice 13: one CUSUM on a 4
 - `src/execution_cost/decay_gate.py` - slice-6 trailing gate, slice-7 CUSUM gate with an ARL-derived level
 - `src/execution_cost/cusum_eval.py` - slice-7 protocol (decay, flip, control) and reference-bias reading; slices 8-12 protocols
 - `src/execution_cost/book_eval.py` - slice-13 book of sleeves, pooled-edge vs per-sleeve CUSUM protocol and post-hoc reading
+- `src/execution_cost/partial_eval.py` - slice-14 partial / staggered decays, hybrid gate protocol and post-hoc reading
 - `scripts/run_walkforward_slice.py` - CLI for slice 5
 - `scripts/run_adaptive_slice.py` - CLI for slice 4
 - `scripts/run_cost_slice.py` - CLI for baseline + cost curve
@@ -146,6 +148,106 @@ Reading:
 - POV is idealised: it sees current-interval volume without lag. *(Slice 3 adds an implementable lag-1 POV.)*
 - Single stock, single day horizon, constant intraday vol, no intraday vol smile, no cross-impact.
 - The first-slice limits still apply to the portfolio-level Sharpe analysis (full-sample stats, synthetic factor).
+
+## Slice 14 (2026-12-15): when one sleeve dies, the pooled gate loses money and a hybrid gate does not fix it
+
+Slice 13 recommended one CUSUM on a 4-sleeve book's pooled edge, assuming the signal family dies on every sleeve at
+once. Its weakness: "a partial decay is the natural next protocol, since there a pooled gate could switch off live
+sleeves or miss the dead one". Slice 14 runs that protocol on slice 13's book (unchanged sleeves, costs, WF-PARTIAL,
+CUSUM ARL 2,520 with a 1,260-bar reference). It also tests one remedy fixed in advance:
+`decay_gate.hybrid_gate_states`. A sleeve trades only while the pooled gate is on *and* its own IC CUSUM is on. The
+own alarm runs at ARL 4 x 2,520, a Bonferroni-style split because the sleeve now has two ways to false-alarm.
+Markets:
+- **partial:** sleeve 0's IC goes 0.10 -> 0 at bar 2,520, and sleeves 1-3 never decay.
+- **staggered:** sleeve k decays at 2,520 + 378k.
+- **control:** no sleeve decays.
+
+Everything was frozen in `partial_eval.PARTIAL_PROTOCOL` and pushed before fresh seeds 1600-1659 (asset seeds
+16000-16593) ran:
+
+- **H25** (reported): after a partial decay, the pooled gate earns less book net bps/day than per-sleeve gates
+  (one-sided paired t, 5%).
+- **H26:** the hybrid beats the pooled gate on the partial book (one-sided, 5%).
+- **H27:** the hybrid is non-inferior to the pooled gate on the staggered book (one-sided 95% lower bound above
+  -0.05 bps/day).
+- **H28:** the hybrid's control cost in mean sleeve Sharpe has a 95% CI upper end below 0.10 (slice 13's budget).
+- The hybrid replaces the pooled gate only if H26, H27 and H28 all pass. **Expectation** from dev seeds 9011-9020
+  (run once, nothing tuned): H25 passes, H26 fails, H27 passes, H28 is a coin flip, so the hybrid is not
+  recommended.
+
+Run: `python scripts/run_partial_cusum.py` (~15 s; `artifacts/partial_cusum.md`). Every bps/day figure is the book's
+net return after bar 2,520: out of sample (walk-forward fold choices) and after slice 1's costs.
+
+| arm | partial: book post bps/day | partial: dead sleeve bps/day | partial: live sleeves bps/day | partial: dead on | partial: live on | staggered: book post bps/day | control: mean sleeve Sharpe | control: book Sharpe |
+|---|---|---|---|---|---|---|---|---|
+| ungated WF-PARTIAL book | 1.729 | -0.750 | 2.556 | 1.000 | 1.000 | -0.017 | 0.882 | 1.763 |
+| CUSUM-IC per sleeve (slice 12 x 4) | 1.546 | -0.202 | 2.128 | 0.239 | 0.839 | 0.242 | 0.801 | 1.619 |
+| one CUSUM-IC on the pooled edge (slice 13) | 1.332 | -0.671 | 2.000 | 0.780 | 0.780 | 0.253 | 0.842 | 1.685 |
+| hybrid: pooled AND own CUSUM at 4 x ARL | 1.307 | -0.245 | 1.824 | 0.270 | 0.718 | 0.247 | 0.794 | 1.601 |
+
+| gate - ungated | partial post bps/day (one-sided) | staggered post bps/day (one-sided) | control sleeve Sharpe | control cost 95% CI (sleeve Sharpe) |
+|---|---|---|---|---|
+| CUSUM-IC per sleeve (slice 12 x 4) | -0.184 ± 0.041 (p = 1.000, 18/60) | +0.259 ± 0.047 (p = 0.000, 44/60) | -0.081 ± 0.008 (p = 0.000, 6/60) | [0.065, 0.097] |
+| one CUSUM-IC on the pooled edge (slice 13) | -0.398 ± 0.037 (p = 1.000, 2/60) | +0.271 ± 0.049 (p = 0.000, 44/60) | -0.040 ± 0.006 (p = 0.000, 7/60) | [0.028, 0.052] |
+| hybrid: pooled AND own CUSUM at 4 x ARL | -0.423 ± 0.046 (p = 1.000, 7/60) | +0.264 ± 0.050 (p = 0.000, 46/60) | -0.088 ± 0.009 (p = 0.000, 2/60) | [0.070, 0.105] |
+
+H25 per sleeve - pooled, partial (one-sided): +0.214 ± 0.041 (p = 0.000, 44/60) -> **True**.
+H26 hybrid - pooled, partial (one-sided): -0.025 ± 0.027 (p = 0.826, 28/60) -> **False**.
+H27 hybrid - pooled, staggered: -0.006 ± 0.015 (p = 0.664, 26/60), one-sided 95% lower bound -0.031 (margin -0.05) -> **True**.
+H28 hybrid control cost CI [0.070, 0.105] (budget 0.10) -> **False**.
+
+**The hybrid is not recommended (H26 and H28 fail), and slice 13's pooled gate is wrong for a partial decay.**
+- The expectation held on all four hypotheses.
+- After one sleeve dies, every gate earns less than no gate at all. The pooled gate costs 0.398 bps/day against the
+  ungated book (better on only 2 of 60 seeds), and per-sleeve gates cost 0.184.
+- The pooled gate keeps the dead sleeve on 0.780 of the time, and it switches the live sleeves off 0.220 of the time.
+- The hybrid does stop the dead sleeve (on 0.270 of the time), but its extra alarms cut the live sleeves to 0.718 on.
+- On the staggered book all three gates are level (+0.259 to +0.271 bps/day over ungated). There the hybrid is
+  non-inferior to the pooled gate, but it misses the control budget (CI upper 0.105).
+- Slice 13's recommendation stands only for books whose sleeves die together. The package default (no gate) is
+  unchanged.
+
+### Post-hoc reading (decides nothing; `python scripts/run_partial_cusum.py --posthoc`, `artifacts/partial_cusum_posthoc.md`)
+
+| arm | dead sleeve part | live sleeves part | total |
+|---|---|---|---|
+| CUSUM-IC per sleeve (slice 12 x 4) | +0.137 | -0.321 | -0.184 |
+| one CUSUM-IC on the pooled edge (slice 13) | +0.020 | -0.417 | -0.398 |
+| hybrid: pooled AND own CUSUM at 4 x ARL | +0.126 | -0.549 | -0.423 |
+
+| k | partial: hybrid - pooled bps/day | p (one-sided) | dead on | live on | control cost | CI upper |
+|---|---|---|---|---|---|---|
+| 1 | -0.068 | 0.991 | 0.212 | 0.687 | 0.109 | 0.129 |
+| 2 | -0.062 | 0.974 | 0.228 | 0.699 | 0.105 | 0.125 |
+| 4 | -0.025 | 0.826 | 0.270 | 0.718 | 0.088 | 0.105 |
+| 8 | -0.014 | 0.694 | 0.303 | 0.727 | 0.077 | 0.096 |
+| 16 | -0.002 | 0.533 | 0.358 | 0.731 | 0.070 | 0.087 |
+
+- **The loss is on the live sleeves.** Against the ungated book, each gate's gain on the dead sleeve (at most +0.137
+  bps/day of book) is smaller than what its false alarms cost the three live sleeves (-0.321 to -0.549). The dead
+  sleeve is a quarter of the book and earns -0.750 bps/day ungated.
+- **The pooled gate finds the dead sleeve late.** Its median delay is 430.5 bars, against 245 for the sleeve's own
+  gate. It is slower on 40 seeds (Wilcoxon p < 0.001) and never switches off on 5. Meanwhile the dead sleeve drags
+  the pooled edge down, so the gate's off time on live sleeves nearly triples (0.075 on control, 0.220 after a partial
+  decay).
+- **No own-ARL factor rescues the hybrid.** Over k = 1 to 16, the hybrid stays behind the pooled gate on the partial
+  book (-0.068 to -0.002), and only k >= 8 meets the control budget.
+
+### Assumptions and limits
+
+- The sleeves' noise is independent, and a dead sleeve's IC drops to exactly 0. A slow fade or a flip on one sleeve
+  is not tested.
+- One partial pattern (1 of 4 dead) and one stagger (378 bars). Each sleeve trades at unit notional with its own
+  costs.
+- Same synthetic AR(1) alpha and cost model as slices 5-13, with 60 seeds. The post-hoc sweep reuses those seeds.
+
+### Weaknesses / next
+
+- No gate tested here beats doing nothing when only one sleeve of four dies. The cost of false alarms on live
+  sleeves dominates, so what is needed is an alarm that can tell *which* sleeve diverged from the others, not a
+  stricter per-sleeve alarm. A leave-one-out test is the next protocol: each sleeve's edge minus the mean of the
+  others.
+- Correlated sleeves and a real multi-asset tape are still untested.
 
 ## Slice 13 (2026-12-10): one CUSUM on the edge pooled across a 4-sleeve book - faster, cheaper, recommended
 
@@ -217,7 +319,7 @@ opt-in overlay (`pooled_ic_record` + `cusum_gate_states`).
 
 - Not tested: correlated sleeves, staggered or partial decays (one sleeve dying while the others live), and a
   real multi-asset tape. A partial decay is the natural next protocol, since there a pooled gate could switch off
-  live sleeves or miss the dead one.
+  live sleeves or miss the dead one. Slice 14 ran it: after a partial decay the pooled gate loses money.
 - Book Sharpe cost (0.091) is still about 5% of the ungated book; whether that is worth +0.53 bps/day after a
   decay depends on how often families die, which this synthetic study cannot say.
 
