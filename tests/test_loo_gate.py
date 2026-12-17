@@ -77,3 +77,15 @@ def test_non_positive_reference_keeps_the_gate_on():
     rng = np.random.default_rng(0)
     recs = [rng.normal(-0.1, 1.0, N) for _ in range(4)]
     assert loo_divergence_states(recs, START, GP).min() == 1.0
+
+
+def test_zero_centring_is_the_default_and_ref_is_available():
+    recs = _records(7)
+    assert np.array_equal(loo_divergence_states(recs, START, GP), loo_divergence_states(recs, START, GP, center="zero"))
+    ref = loo_divergence_states(recs, START, GP, center="ref")
+    assert ref.shape == (4, N - START)
+    # a sleeve whose alive edge sits above the others' is never flagged by zero-centring for being higher
+    hi = [r + (0.2 if j == 0 else 0.0) for j, r in enumerate(recs)]
+    assert loo_divergence_states(hi, START, GP)[0].min() == 1.0
+    with pytest.raises(ValueError):
+        loo_divergence_states(recs, START, GP, center="median")

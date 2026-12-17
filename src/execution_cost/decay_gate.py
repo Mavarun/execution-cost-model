@@ -320,18 +320,26 @@ def hybrid_gate_states(own_record: np.ndarray, pooled_on: np.ndarray, start: int
 
 
 def loo_divergence_states(records: list[np.ndarray], start: int, gate: CusumGateParams,
-                          arl_factor: float = 1.0) -> np.ndarray:
+                          arl_factor: float = 1.0, center: str = "zero") -> np.ndarray:
     """Per-sleeve LOO divergence gate states, shape ``(K, len - start)``.
 
     For sleeve ``j``: ``d_j = records[j] - mean(records[i], i != j)``. Reference over the ``ref_bars``
-    bars before ``start``: ``m0`` = mean of ``d_j`` (about 0 when the sleeves are alike), ``sd`` = sd
-    of ``d_j``, and ``mu`` = mean of the *other* sleeves' reference edges (how far ``d_j`` falls if
+    bars before ``start``: ``m0`` = 0 with ``center="zero"`` (the default: sleeves trade one signal
+    family, so with no divergence ``d_j`` has mean 0 by design) or the reference mean of ``d_j`` with
+    ``center="ref"``; ``sd`` = sd of ``d_j``, and ``mu`` = mean of the *other* sleeves' reference edges (how far ``d_j`` falls if
     sleeve ``j`` dies while the others live). A two-sided CUSUM tests "no divergence" (mean ``m0``)
     against "sleeve j dead" (mean ``m0 - mu``) with midpoint ``c = m0 - mu / 2``: the off-sum adds
     ``(c - d) / sd``, the on-sum ``(d - c) / sd``; the alarm level comes from ``siegmund_h(mu / (2 sd),
     arl_factor * gate.arl0)`` unless ``gate.h`` is set; each switch resets both sums. State at bar ``t``
     uses bars before ``t``. If ``mu <= 0`` the sleeve's gate stays on. ``gate.shrink`` scales ``mu``;
     ``on_frac`` and ``max_off`` are not used.
+
+    Why zero by default (chosen on dev seeds 9021-9030, before any fresh seed ran): the estimated
+    ``m0`` has a standard error of about ``sd / sqrt(1260)`` = 0.028 sd, the same size as the drift the
+    alarm is solved for (``mu / (2 sd)`` ~ 0.03), so it moves the in-control run length far from its
+    target; on the dev seeds the ``ref`` centring kept a live control sleeve on only 0.728 of the time
+    (control cost CI upper 0.208) against 0.857 (0.093) for ``zero``. The price: sleeves whose alive
+    edges differ by design would look divergent.
     """
     recs = [np.asarray(r, dtype=float) for r in records]
     if len(recs) < 2:
@@ -340,6 +348,8 @@ def loo_divergence_states(records: list[np.ndarray], start: int, gate: CusumGate
         raise ValueError("records must have the same length")
     if arl_factor <= 0:
         raise ValueError("need arl_factor > 0")
+    if center not in ("zero", "ref"):
+        raise ValueError("center must be 'zero' or 'ref'")
     if start < gate.ref_bars or gate.ref_bars < 20:
         raise ValueError("need ref_bars >= 20 bars of history before start")
     mat = np.vstack(recs)
@@ -351,7 +361,8 @@ def loo_divergence_states(records: list[np.ndarray], start: int, gate: CusumGate
     for j in range(k):
         d = mat[j] - (total - mat[j]) / (k - 1)
         ref = d[start - gate.ref_bars:start]
-        m0, sd = float(ref.mean()), float(ref.std(ddof=1))
+        m0 = float(ref.mean()) if center == "ref" else 0.0
+        sd = float(ref.std(ddof=1))
         mu = gate.shrink * float((ref_means.sum() - ref_means[j]) / (k - 1))
         if mu <= 0 or sd <= 0:
             continue
@@ -390,11 +401,11 @@ def pruned_pooled_record(records: list[np.ndarray], loo_on: np.ndarray, start: i
 
 
 def loo_pruned_gate_states(records: list[np.ndarray], start: int, gate: CusumGateParams,
-                           arl_factor: float = 1.0) -> np.ndarray:
+                           arl_factor: float = 1.0, center: str = "zero") -> np.ndarray:
     """Slice-15 book overlay, shape ``(K, len - start)``: sleeve ``j`` is on while its LOO gate is on
     *and* the pooled CUSUM on the pruned pool (:func:`pruned_pooled_record`) is on. The LOO part
     catches one sleeve dying alone; the pooled part keeps slice 13's protection when they die together.
     """
-    loo = loo_divergence_states(records, start, gate, arl_factor)
+    loo = loo_divergence_states(records, start, gate, arl_factor, center)
     pooled = cusum_gate_states(pruned_pooled_record(records, loo, start), start, gate)
     return loo * pooled[None, :]
