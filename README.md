@@ -58,6 +58,7 @@ python scripts/run_offcap_cusum.py                  # slice 11: shrunk CUSUM wit
 python scripts/run_ic_cusum.py                      # slice 12: CUSUM on the signal edge vs on net PnL (~3 s)
 python scripts/run_book_cusum.py                    # slice 13: one CUSUM on a 4-sleeve book's pooled edge vs one per sleeve (~10 s)
 python scripts/run_partial_cusum.py                 # slice 14: the pooled gate under partial / staggered decays, and a hybrid gate (~15 s; --posthoc ~40 s)
+python scripts/run_loo_cusum.py                     # slice 15: leave-one-out divergence alarm with a pruned pooled gate (~10 s; --posthoc ~30 s)
 ```
 
 ## Layout
@@ -87,6 +88,7 @@ python scripts/run_partial_cusum.py                 # slice 14: the pooled gate 
 - `src/execution_cost/cusum_eval.py` - slice-7 protocol (decay, flip, control) and reference-bias reading; slices 8-12 protocols
 - `src/execution_cost/book_eval.py` - slice-13 book of sleeves, pooled-edge vs per-sleeve CUSUM protocol and post-hoc reading
 - `src/execution_cost/partial_eval.py` - slice-14 partial / staggered decays, hybrid gate protocol and post-hoc reading
+- `src/execution_cost/loo_eval.py` - slice-15 leave-one-out pruned gate protocol and post-hoc reading
 - `scripts/run_walkforward_slice.py` - CLI for slice 5
 - `scripts/run_adaptive_slice.py` - CLI for slice 4
 - `scripts/run_cost_slice.py` - CLI for baseline + cost curve
@@ -148,6 +150,109 @@ Reading:
 - POV is idealised: it sees current-interval volume without lag. *(Slice 3 adds an implementable lag-1 POV.)*
 - Single stock, single day horizon, constant intraday vol, no intraday vol smile, no cross-impact.
 - The first-slice limits still apply to the portfolio-level Sharpe analysis (full-sample stats, synthetic factor).
+
+## Slice 15 (2026-12-17): a leave-one-out alarm names the dead sleeve and beats the pooled gate, but still not doing nothing
+
+Slice 14's weakness: after one sleeve of four dies, every gate tested earns less than no gate, because false alarms
+on the live sleeves cost more than stopping the dead one saves. "What is needed is an alarm that can tell *which*
+sleeve diverged from the others ... A leave-one-out test is the next protocol." Slice 15 runs it on slice 14's book
+(same sleeves, markets, costs, WF-PARTIAL and CUSUM ARL 2,520 on a 1,260-bar reference; only the seeds are new).
+
+- `decay_gate.loo_divergence_states`: per sleeve, a two-sided CUSUM on d_j = edge_j minus the mean of the other
+  three edges, testing "no divergence" (mean 0) against "sleeve j dead while the others live" (mean minus the
+  others' alive edge), alarm level from the Siegmund ARL at 4 x 2,520. A common decay leaves d_j in place.
+- `decay_gate.loo_pruned_gate_states`: sleeve j trades while its LOO gate is on *and* slice 13's pooled CUSUM,
+  computed on the pool without the LOO-off sleeves (`pruned_pooled_record`), is on.
+- One design choice was made on dev seeds 9021-9030 before any fresh seed ran, and is disclosed: d_j is centred at
+  0, not at its reference mean. The estimated mean's standard error (~0.028 sd) is as large as the drift the
+  alarm is solved for (~0.03), and ref-centring kept a control sleeve on only 0.728 of the time on the dev seeds
+  (control cost CI upper 0.208) against 0.857 (0.093).
+
+Frozen in `loo_eval.LOO_PROTOCOL` and pushed before fresh seeds 1700-1759 (asset seeds 17000-17593) ran:
+
+- **H29:** LOO-pruned beats the pooled gate on the partial book (one-sided paired t, 5%).
+- **H30:** LOO-pruned beats doing nothing on the partial book (one-sided, 5%). Slice 14 found no gate that does.
+- **H31:** LOO-pruned is non-inferior to the pooled gate on the staggered book (one-sided 95% lower bound above
+  -0.05 bps/day).
+- **H32:** LOO-pruned's control cost in mean sleeve Sharpe has a 95% CI upper end below 0.10.
+- LOO-pruned replaces the pooled gate only if H29, H31 and H32 pass; the README may say a gate beats no gate after a
+  lone death only if H30 passes. **Expectation** from the dev seeds (optimistic, since the centring was chosen
+  there): H29 fails, H30 fails, H31 fails narrowly, H32 passes.
+
+Run: `python scripts/run_loo_cusum.py` (~10 s; `artifacts/loo_cusum.md`). Every bps/day figure is the book's net
+return after bar 2,520: out of sample (walk-forward fold choices) and after slice 1's costs.
+
+| arm | partial: book post bps/day | partial: dead sleeve bps/day | partial: live sleeves bps/day | partial: dead on | partial: live on | staggered: book post bps/day | control: live on | control: mean sleeve Sharpe |
+|---|---|---|---|---|---|---|---|---|
+| ungated WF-PARTIAL book | 1.923 | -0.589 | 2.760 | 1.000 | 1.000 | 0.148 | 1.000 | 0.955 |
+| CUSUM-IC per sleeve (slice 12 x 4) | 1.658 | -0.215 | 2.282 | 0.247 | 0.838 | 0.358 | 0.842 | 0.864 |
+| one CUSUM-IC on the pooled edge (slice 13) | 1.525 | -0.490 | 2.196 | 0.797 | 0.797 | 0.355 | 0.934 | 0.923 |
+| LOO divergence AND pooled on the pruned pool (slice 15) | 1.664 | -0.233 | 2.296 | 0.218 | 0.823 | 0.371 | 0.842 | 0.880 |
+
+| gate - ungated | partial post bps/day (one-sided) | staggered post bps/day (one-sided) | control sleeve Sharpe | control cost 95% CI (sleeve Sharpe) |
+|---|---|---|---|---|
+| CUSUM-IC per sleeve (slice 12 x 4) | -0.265 ± 0.035 (p = 1.000, 9/60) | +0.210 ± 0.043 (p = 0.000, 42/60) | -0.091 ± 0.008 (p = 0.000, 4/60) | [0.076, 0.106] |
+| one CUSUM-IC on the pooled edge (slice 13) | -0.398 ± 0.032 (p = 1.000, 1/60) | +0.208 ± 0.044 (p = 0.000, 47/60) | -0.032 ± 0.005 (p = 0.000, 3/60) | [0.022, 0.041] |
+| LOO divergence AND pooled on the pruned pool (slice 15) | -0.259 ± 0.038 (p = 1.000, 12/60) | +0.223 ± 0.046 (p = 0.000, 46/60) | -0.075 ± 0.007 (p = 0.000, 2/60) | [0.061, 0.090] |
+
+H29 LOO-pruned - pooled, partial (one-sided): +0.139 ± 0.035 (p = 0.000, 41/60) -> **True**.
+H30 LOO-pruned - ungated, partial (one-sided): -0.259 ± 0.038 (p = 1.000, 12/60) -> **False**.
+H31 LOO-pruned - pooled, staggered: +0.016 ± 0.019 (p = 0.410, 28/60), one-sided 95% lower bound -0.015 (margin -0.05) -> **True**.
+H32 LOO-pruned control cost CI [0.061, 0.090] (budget 0.10) -> **True**.
+
+**LOO-pruned is recommended over the pooled gate (H29, H31, H32 pass), but no gate beats doing nothing after a lone
+sleeve death (H30 fails).**
+- LOO-pruned stops the dead sleeve (on 0.218 of the time vs 0.797 for the pooled gate) and keeps the live sleeves on
+  a little more (0.823 vs 0.797). That is +0.139 bps/day over the pooled gate on the partial book.
+- It is level with plain per-sleeve gates on the partial book (-0.259 vs -0.265 bps/day against ungated) at a lower
+  control cost (CI 0.061-0.090 vs 0.076-0.106), and it keeps the common-decay protection (staggered +0.223).
+- Its control cost is still over twice the pooled gate's (0.022-0.041).
+- The expectation was wrong on H29 and H31 (it said both fail): 10 dev seeds were too few to read a +0.14 bps/day
+  effect. The package default (no gate) is unchanged.
+
+### Post-hoc reading (decides nothing; `python scripts/run_loo_cusum.py --posthoc`, `artifacts/loo_cusum_posthoc.md`)
+
+| arm | dead sleeve part | live sleeves part | total |
+|---|---|---|---|
+| CUSUM-IC per sleeve (slice 12 x 4) | +0.093 | -0.358 | -0.265 |
+| one CUSUM-IC on the pooled edge (slice 13) | +0.025 | -0.423 | -0.398 |
+| LOO divergence AND pooled on the pruned pool (slice 15) | +0.089 | -0.348 | -0.259 |
+
+| arm | median | never off | slower / faster than its own gate | Wilcoxon p |
+|---|---|---|---|---|
+| CUSUM-IC per sleeve (slice 12 x 4) | 322.0 | 0 | - | - |
+| one CUSUM-IC on the pooled edge (slice 13) | 556.0 | 3 | - | - |
+| LOO divergence AND pooled on the pruned pool (slice 15) | 350.0 | 0 | 36 / 20 | 0.0579 |
+
+| k | partial: LOO - ungated bps/day | p (one-sided) | partial: LOO - pooled | dead on | live on | control cost | CI upper |
+|---|---|---|---|---|---|---|---|
+| 4 | -0.259 | 1.000 | +0.139 | 0.218 | 0.823 | 0.075 | 0.090 |
+| 8 | -0.255 | 1.000 | +0.143 | 0.264 | 0.831 | 0.052 | 0.063 |
+| 16 | -0.255 | 1.000 | +0.143 | 0.332 | 0.828 | 0.043 | 0.055 |
+| 32 | -0.267 | 1.000 | +0.131 | 0.389 | 0.835 | 0.040 | 0.051 |
+
+- **The loss is still on the live sleeves.** LOO-pruned recovers as much on the dead sleeve as per-sleeve gates do
+  (+0.089 of a possible +0.147 bps/day of book), but the live sleeves give back -0.348.
+- **LOO finds the dead sleeve about as fast as its own gate** (median 350 vs 322 bars, p = 0.058) and much faster
+  than the pooled gate (556).
+- **No LOO alarm rate beats doing nothing.** Raising the ARL factor from 4 to 32 cuts the control cost from 0.075
+  to 0.040 but leaves the partial book 0.255-0.267 bps/day behind ungated, and the live sleeves stay about 0.83 on
+  at every k, so their off time is not mainly LOO false alarms (the pooled part's share was not measured
+  separately).
+
+### Assumptions and limits
+
+- The sleeves trade one signal family with equal alive edges, so zero-centring is exact here. Sleeves whose edges
+  differ by design would need the reference mean, and slice 15 shows that estimate is too noisy at 1,260 bars.
+- Independent sleeve noise; a dead sleeve's IC drops to exactly 0; one partial pattern (1 of 4) and one stagger.
+- Same synthetic AR(1) alpha and cost model as slices 5-14, 60 seeds; the post-hoc sweep reuses them.
+
+### Weaknesses / next
+
+- Still no gate beats doing nothing after a lone sleeve death: the live sleeves lose about 0.35 bps/day of book to
+  off time that no alarm rate removes. The next test should price the exit and re-entry trades themselves (does a
+  slower re-entry or a partial de-risk instead of a full stop keep the live sleeves' edge?).
+- Correlated sleeves, unequal alive edges and a real multi-asset tape are still untested.
 
 ## Slice 14 (2026-12-15): when one sleeve dies, the pooled gate loses money and a hybrid gate does not fix it
 
@@ -246,7 +351,7 @@ H28 hybrid control cost CI [0.070, 0.105] (budget 0.10) -> **False**.
 - No gate tested here beats doing nothing when only one sleeve of four dies. The cost of false alarms on live
   sleeves dominates, so what is needed is an alarm that can tell *which* sleeve diverged from the others, not a
   stricter per-sleeve alarm. A leave-one-out test is the next protocol: each sleeve's edge minus the mean of the
-  others.
+  others. Slice 15 ran it: it beats the pooled gate but still not doing nothing.
 - Correlated sleeves and a real multi-asset tape are still untested.
 
 ## Slice 13 (2026-12-10): one CUSUM on the edge pooled across a 4-sleeve book - faster, cheaper, recommended
