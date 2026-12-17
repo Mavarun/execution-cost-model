@@ -129,3 +129,49 @@ def run_loo_study(seeds=None, arl_factor: float | None = None) -> dict:
     out["H32"] = bool(cis["LOO-pruned"][1] < p["max_control_sharpe_loss"])
     out["recommend_loo"] = bool(out["H29"] and out["H31"] and out["H32"])
     return out
+
+
+def loo_reading(seeds=None, arl_factors=(4, 8, 16, 32)) -> dict:
+    """Post-hoc slice-15 reading (decides nothing; written after the verdicts, same fresh seeds).
+
+    * Loss split on the partial book: each gate's post-break bps/day minus the ungated book's, split into
+      the dead sleeve's part (1/K of its difference) and the live sleeves' part.
+    * Detection of the dead sleeve: bars from the break to its first off bar (never off = rest of path),
+      median per gate and paired against the sleeve's own CUSUM.
+    * LOO ARL sweep (``arl_factors``; 4 is the frozen value): partial gain over ungated and over pooled,
+      dead / live on, and control cost with its CI upper end. Does any alarm rate make the overlay beat
+      doing nothing?
+    """
+    from scipy import stats
+
+    seeds = tuple(seeds if seeds is not None else LOO_PROTOCOL["seeds"])
+    part = [loo_seed(s, "partial") for s in seeds]
+    gated = ("CUSUM-IC/sleeve", "CUSUM-IC/pooled", "LOO-pruned")
+    split = {}
+    for a in gated:
+        dead = np.array([(r[a]["dead_post_bps"] - r["ungated"]["dead_post_bps"]) / K for r in part])
+        live = np.array([(r[a]["live_post_bps"] - r["ungated"]["live_post_bps"]) * (K - 1) / K for r in part])
+        split[a] = {"dead_part": float(dead.mean()), "live_part": float(live.mean()), "total": float((dead + live).mean())}
+    rest = 5040 - FIRST_BREAK
+    delays = {a: np.array([r[a]["dead_first_off"] if r[a]["dead_first_off"] is not None else rest for r in part],
+                          dtype=float) for a in gated}
+    delay = {a: {"median": float(np.median(d)), "never_off": int((d == rest).sum())} for a, d in delays.items()}
+    d = delays["LOO-pruned"] - delays["CUSUM-IC/sleeve"]
+    delay["LOO-pruned"].update({"vs_own_slower": int((d > 0).sum()), "vs_own_faster": int((d < 0).sum()),
+                                "wilcoxon_p": float(stats.wilcoxon(delays["LOO-pruned"], delays["CUSUM-IC/sleeve"]).pvalue)
+                                if np.any(d) else 1.0})
+    sweep = {}
+    for f in arl_factors:
+        pk = [loo_seed(s, "partial", arl_factor=f) for s in seeds]
+        ck = [loo_seed(s, "control", arl_factor=f) for s in seeds]
+        loo_p = np.array([r["LOO-pruned"]["post_bps"] for r in pk])
+        vs_u = paired_seed_test(loo_p, np.array([r["ungated"]["post_bps"] for r in pk]), alternative="greater")
+        vs_p = paired_seed_test(loo_p, np.array([r["CUSUM-IC/pooled"]["post_bps"] for r in pk]), alternative="greater")
+        cost = paired_seed_test(np.array([r["LOO-pruned"]["sleeve_sharpe"] for r in ck]),
+                                np.array([r["ungated"]["sleeve_sharpe"] for r in ck]))
+        sweep[str(f)] = {"vs_ungated_bps": vs_u["mean"], "vs_ungated_p": vs_u["p"], "vs_pooled_bps": vs_p["mean"],
+                         "dead_on": float(np.mean([r["LOO-pruned"]["dead_on_post"] for r in pk])),
+                         "live_on": float(np.mean([r["LOO-pruned"]["live_on_post"] for r in pk])),
+                         "control_cost": float(-cost["mean"]),
+                         "control_cost_ci_hi": float(-(cost["mean"] - 1.96 * cost["se"]))}
+    return {"n": len(seeds), "loss_split": split, "dead_delay": delay, "arl_sweep": sweep}
