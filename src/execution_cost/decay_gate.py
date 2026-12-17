@@ -307,3 +307,94 @@ def hybrid_gate_states(own_record: np.ndarray, pooled_on: np.ndarray, start: int
     if pooled_on.shape != own.shape:
         raise ValueError("pooled_on must cover the same OOS bars as the sleeve")
     return own * pooled_on
+
+
+# --- Slice 15: a leave-one-out divergence alarm that names the sleeve that died -------------------
+# Slice 14: when one sleeve of four dies, every gate tested earns less than no gate. The pooled gate
+# finds the dead sleeve late (its edge falls by only 1/K) and, dragged down by it, switches the live
+# sleeves off; a sleeve's own CUSUM false-alarms on live sleeves as often as it catches the dead one.
+# A leave-one-out (LOO) statistic compares a sleeve with the rest of the book: d_j = edge_j - mean of
+# the other edges. A common decay moves every edge together, so d_j stays put; only a sleeve that
+# diverges from the others moves it. That sleeve is then switched off *and dropped from the pool*, so
+# the pooled gate stops being dragged down by it.
+
+
+def loo_divergence_states(records: list[np.ndarray], start: int, gate: CusumGateParams,
+                          arl_factor: float = 1.0) -> np.ndarray:
+    """Per-sleeve LOO divergence gate states, shape ``(K, len - start)``.
+
+    For sleeve ``j``: ``d_j = records[j] - mean(records[i], i != j)``. Reference over the ``ref_bars``
+    bars before ``start``: ``m0`` = mean of ``d_j`` (about 0 when the sleeves are alike), ``sd`` = sd
+    of ``d_j``, and ``mu`` = mean of the *other* sleeves' reference edges (how far ``d_j`` falls if
+    sleeve ``j`` dies while the others live). A two-sided CUSUM tests "no divergence" (mean ``m0``)
+    against "sleeve j dead" (mean ``m0 - mu``) with midpoint ``c = m0 - mu / 2``: the off-sum adds
+    ``(c - d) / sd``, the on-sum ``(d - c) / sd``; the alarm level comes from ``siegmund_h(mu / (2 sd),
+    arl_factor * gate.arl0)`` unless ``gate.h`` is set; each switch resets both sums. State at bar ``t``
+    uses bars before ``t``. If ``mu <= 0`` the sleeve's gate stays on. ``gate.shrink`` scales ``mu``;
+    ``on_frac`` and ``max_off`` are not used.
+    """
+    recs = [np.asarray(r, dtype=float) for r in records]
+    if len(recs) < 2:
+        raise ValueError("need at least two sleeves")
+    if len({r.size for r in recs}) != 1:
+        raise ValueError("records must have the same length")
+    if arl_factor <= 0:
+        raise ValueError("need arl_factor > 0")
+    if start < gate.ref_bars or gate.ref_bars < 20:
+        raise ValueError("need ref_bars >= 20 bars of history before start")
+    mat = np.vstack(recs)
+    k, n_all = mat.shape
+    n = n_all - start
+    total = mat.sum(axis=0)
+    ref_means = mat[:, start - gate.ref_bars:start].mean(axis=1)
+    out = np.ones((k, n))
+    for j in range(k):
+        d = mat[j] - (total - mat[j]) / (k - 1)
+        ref = d[start - gate.ref_bars:start]
+        m0, sd = float(ref.mean()), float(ref.std(ddof=1))
+        mu = gate.shrink * float((ref_means.sum() - ref_means[j]) / (k - 1))
+        if mu <= 0 or sd <= 0:
+            continue
+        c = m0 - 0.5 * mu
+        h = gate.h if gate.h is not None else siegmund_h(0.5 * mu / sd, arl_factor * gate.arl0)
+        state, s_off, s_on = 1.0, 0.0, 0.0
+        for i in range(n):
+            out[j, i] = state
+            x = d[start + i]
+            s_off = max(0.0, s_off + (c - x) / sd)
+            s_on = max(0.0, s_on + (x - c) / sd)
+            if state == 1.0 and s_off > h:
+                state, s_off, s_on = 0.0, 0.0, 0.0
+            elif state == 0.0 and s_on > h:
+                state, s_off, s_on = 1.0, 0.0, 0.0
+    return out
+
+
+def pruned_pooled_record(records: list[np.ndarray], loo_on: np.ndarray, start: int) -> np.ndarray:
+    """Pooled edge that drops sleeves the LOO gate has switched off.
+
+    Before ``start``: the plain equal-weight mean (the reference window, every sleeve on). At OOS bar
+    ``start + i``: the mean over sleeves with ``loo_on[:, i] == 1`` (that set is fixed before the bar
+    is observed); if every sleeve is off, the mean over all of them. Pass it to
+    :func:`cusum_gate_states` in place of :func:`pooled_ic_record`.
+    """
+    mat = np.vstack([np.asarray(r, dtype=float) for r in records])
+    on = np.asarray(loo_on, dtype=float)
+    if on.shape != (mat.shape[0], mat.shape[1] - start):
+        raise ValueError("loo_on must be (K, len - start)")
+    out = mat.mean(axis=0)
+    w = on.sum(axis=0)
+    oos = mat[:, start:]
+    out[start:] = np.where(w > 0, (oos * on).sum(axis=0) / np.maximum(w, 1.0), oos.mean(axis=0))
+    return out
+
+
+def loo_pruned_gate_states(records: list[np.ndarray], start: int, gate: CusumGateParams,
+                           arl_factor: float = 1.0) -> np.ndarray:
+    """Slice-15 book overlay, shape ``(K, len - start)``: sleeve ``j`` is on while its LOO gate is on
+    *and* the pooled CUSUM on the pruned pool (:func:`pruned_pooled_record`) is on. The LOO part
+    catches one sleeve dying alone; the pooled part keeps slice 13's protection when they die together.
+    """
+    loo = loo_divergence_states(records, start, gate, arl_factor)
+    pooled = cusum_gate_states(pruned_pooled_record(records, loo, start), start, gate)
+    return loo * pooled[None, :]
